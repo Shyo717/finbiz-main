@@ -7,6 +7,7 @@ import 'package:finbiz/core/providers/api_providers.dart';
 import 'package:finbiz/core/widgets/finbiz_logo.dart';
 import 'package:finbiz/data/repositories/finance_repository.dart';
 import 'package:finbiz/data/services/auth_service.dart';
+import 'package:finbiz/data/services/supabase_service.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -95,21 +96,32 @@ class SettingsScreen extends ConsumerWidget {
               color: Colors.white,
               borderRadius: BorderRadius.circular(20),
             ),
-            child: const Row(
+            child: Row(
               children: [
-                Icon(Icons.storage_rounded, color: AppTheme.primaryBlue),
-                SizedBox(width: 12),
+                Icon(
+                  SupabaseService.isConfigured
+                      ? Icons.cloud_done_outlined
+                      : Icons.storage_rounded,
+                  color: AppTheme.primaryBlue,
+                ),
+                const SizedBox(width: 12),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Perlindungan data aktif',
-                        style: TextStyle(fontWeight: FontWeight.w700),
+                        SupabaseService.isConfigured
+                            ? 'Supabase dikonfigurasi'
+                            : 'Perlindungan data aktif',
+                        style: const TextStyle(fontWeight: FontWeight.w700),
                       ),
                       Text(
-                        'Data TEST_FINBIZ disimpan lokal secara permanen dan dipisahkan per akun pada perangkat ini.',
-                        style: TextStyle(color: Colors.black54),
+                        !SupabaseService.isConfigured
+                            ? 'Data tersimpan lokal di perangkat ini.'
+                            : SupabaseService.lastSyncError == null
+                            ? 'Profil, stok, dan data keuangan disinkronkan ke cloud per akun.'
+                            : 'Sinkronisasi bermasalah: ${SupabaseService.lastSyncError}',
+                        style: const TextStyle(color: Colors.black54),
                       ),
                     ],
                   ),
@@ -191,9 +203,10 @@ class SettingsScreen extends ConsumerWidget {
             subtitle: 'IDR (Rupiah)',
             icon: Icons.attach_money_outlined,
           ),
-          _PrototypeTestModeTile(
-            enabled: financeState?.isPrototypeTestMode ?? false,
-          ),
+          if (!SupabaseService.isConfigured)
+            _PrototypeTestModeTile(
+              enabled: financeState?.isPrototypeTestMode ?? false,
+            ),
           _SettingTile(
             title: 'Cadangkan data JSON',
             subtitle: 'Simpan cadangan seluruh data keuangan lokal',
@@ -205,6 +218,12 @@ class SettingsScreen extends ConsumerWidget {
             subtitle: 'Ganti data saat ini dari berkas cadangan',
             icon: Icons.restore_outlined,
             onTap: () => _restoreData(context, ref),
+          ),
+          _SettingTile(
+            title: 'Impor data Excel',
+            subtitle: 'Unduh template, validasi, dan impor workbook .xlsx',
+            icon: Icons.table_view_outlined,
+            onTap: () => context.push('/excel-import'),
           ),
           const SizedBox(height: 8),
           Card(

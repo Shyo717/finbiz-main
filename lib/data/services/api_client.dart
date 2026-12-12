@@ -33,6 +33,10 @@ class ApiClient {
   static const _testProfileKeyPrefix = 'finbiz_profile_test_';
   static const _testModeKeyPrefix = 'finbiz_test_mode_';
   static const _testBackupKeyPrefix = 'finbiz_pretest_backup_';
+  static const _externalFinanceKeyPrefix = 'finbiz_cloud_finance_';
+  static const _externalSyncKeyPrefix = 'finbiz_cloud_inventory_pending_';
+  static const _externalProfileKeyPrefix = 'finbiz_cloud_profile_';
+  static const _externalFinanceSyncKeyPrefix = 'finbiz_cloud_finance_pending_';
 
   AppUser? _currentUser;
   final Map<String, String> _passwordResetTokens = {};
@@ -42,6 +46,7 @@ class ApiClient {
   final List<Map<String, dynamic>> _budgets = [];
   final List<Map<String, dynamic>> _notifications = [];
   final List<Map<String, dynamic>> _savings = [];
+  final List<Map<String, dynamic>> _importHistory = [];
   final List<Map<String, dynamic>> _products = [];
   final List<Map<String, dynamic>> _stockMovements = [];
   List<Map<String, dynamic>> _accounts = [];
@@ -50,11 +55,33 @@ class ApiClient {
   Future<void> _mutation = Future<void>.value();
   bool _initialized = false;
   bool _prototypeTestMode = false;
+  bool _externalSession = false;
+  int _externalSyncSuspension = 0;
   int _lastIdTimestamp = 0;
 
   String get baseUrl => '';
   AppUser? get currentUser => _currentUser;
   bool get isPrototypeTestMode => _prototypeTestMode;
+  bool get externalSyncSuspended => _externalSyncSuspension > 0;
+
+  Future<T> runWithExternalSyncSuspended<T>(
+    Future<T> Function() action,
+  ) async {
+    _externalSyncSuspension++;
+    try {
+      return await action();
+    } finally {
+      _externalSyncSuspension--;
+    }
+  }
+
+  Future<void> stageBusinessProfile(BusinessProfile profile) async {
+    if (_externalSession) {
+      await updateExternalProfile(profile.toJson());
+    } else {
+      await patch('/business-profile', body: profile.toJson());
+    }
+  }
 
   Stream<AppUser?> get authStateChanges => Stream.multi((controller) {
     controller.add(_currentUser);
@@ -112,7 +139,7 @@ class ApiClient {
     if (financeRaw == null) {
       _clearFinance();
       _seedData();
-      await _persistFinance();
+      await _persistFinance(markExternalPending: false);
       return;
     }
     final data = Map<String, dynamic>.from(jsonDecode(financeRaw) as Map);
@@ -122,6 +149,7 @@ class ApiClient {
     _replaceList(_budgets, data['budgets']);
     _replaceList(_notifications, data['notifications']);
     _replaceList(_savings, data['savings']);
+    _replaceList(_importHistory, data['import_history']);
     _replaceList(_products, data['products']);
     _replaceList(_stockMovements, data['stock_movements']);
   }
@@ -133,6 +161,7 @@ class ApiClient {
     _budgets.clear();
     _notifications.clear();
     _savings.clear();
+    _importHistory.clear();
     _products.clear();
     _stockMovements.clear();
   }
@@ -174,6 +203,9 @@ class ApiClient {
 
   String get _activeFinanceKey {
     final userId = _currentUser?.id;
+    if (_externalSession && userId != null) {
+      return '$_externalFinanceKeyPrefix${userId}_v1';
+    }
     if (_prototypeTestMode && userId != null) {
       return '$_testFinanceKeyPrefix${userId}_v1';
     }
@@ -309,6 +341,7 @@ class ApiClient {
         'budgets': List<Map<String, dynamic>>.from(_budgets),
         'notifications': List<Map<String, dynamic>>.from(_notifications),
         'savings': List<Map<String, dynamic>>.from(_savings),
+        'import_history': List<Map<String, dynamic>>.from(_importHistory),
         'products': List<Map<String, dynamic>>.from(_products),
         'stock_movements': List<Map<String, dynamic>>.from(_stockMovements),
         'is_prototype_test_mode': _prototypeTestMode,
@@ -348,8 +381,15 @@ class ApiClient {
     if (path == '/auth/change-password') return _changePassword(payload);
     if (path == '/category-templates') return _applyCategoryTemplates(payload);
     if (path == '/products') return _addProduct(payload);
+    if (path == '/import-history') return _addImportHistory(payload);
     if (path == '/business-operations') {
       return _recordBusinessOperation(payload);
+    }
+    final contributionMatch = RegExp(
+      r'^/savings/([^/]+)/contributions$',
+    ).firstMatch(path);
+    if (contributionMatch != null) {
+      return _contributeSavings(contributionMatch.group(1)!, payload);
     }
     if (path == '/auth/logout') {
       await clearSession();
@@ -657,6 +697,54 @@ class ApiClient {
     });
   }
 
+  Future<Map<String, dynamic>> _addImportHistory(
+    Map<String, dynamic> body,
+  ) async {
+    final fileName = (body['file_name'] as String? ?? '').trim();
+    final fileHash = (body['file_hash'] as String? ?? '').trim();
+    if (fileName.isEmpty || fileHash.isEmpty) {
+      throw const ApiException(422, 'Informasi riwayat import tidak valid.');
+    }
+    return _serialized(() async {
+      final record = _tagTestData({
+        'id': _id('import'),
+        ...body,
+        'imported_at': DateTime.now().toIso8601String(),
+      });
+      _importHistory.insert(0, record);
+      await _persistFinance();
+      return {'record': record};
+    });
+  }
+
+  Future<Map<String, dynamic>> _contributeSavings(
+    String savingId,
+    Map<String, dynamic> body,
+  ) async {
+    final amount = (body['amount'] as num?)?.toDouble();
+    if (amount == null || !amount.isFinite || amount <= 0) {
+      throw const ApiException(422, 'Jumlah setoran tidak valid.');
+    }
+    return _serialized(() async {
+      final index = _savings.indexWhere((row) => row['id'] == savingId);
+      if (index < 0) {
+        throw const ApiException(404, 'Target tabungan tidak ditemukan.');
+      }
+      final target = _savings[index];
+      final current = (target['current_amount'] as num? ?? 0).toDouble();
+      final targetAmount = (target['target_amount'] as num).toDouble();
+      if (current + amount > targetAmount) {
+        throw const ApiException(422, 'Jumlah setoran melebihi target.');
+      }
+      _savings[index] = _tagTestData({
+        ...target,
+        'current_amount': current + amount,
+      });
+      await _persistFinance();
+      return {'message': 'Setoran berhasil disimpan.'};
+    });
+  }
+
   Future<Map<String, dynamic>> _addProduct(Map<String, dynamic> body) async {
     _requireStockAccess();
     final product = _parseProduct(body);
@@ -692,6 +780,7 @@ class ApiClient {
         );
       }
       await _persistFinance();
+      await _markExternalInventoryPending();
       return {'product': savedRow};
     });
   }
@@ -730,6 +819,7 @@ class ApiClient {
           'test_tag': _products[index]['test_tag'],
       });
       await _persistFinance();
+      await _markExternalInventoryPending();
       return {'product': saved.toJson()};
     });
   }
@@ -758,6 +848,7 @@ class ApiClient {
       }
       _products.removeAt(index);
       await _persistFinance();
+      await _markExternalInventoryPending();
       return {'message': 'Produk berhasil dihapus.'};
     });
   }
@@ -1221,6 +1312,7 @@ class ApiClient {
           );
         }
         await _persistFinance();
+        await _markExternalInventoryPending();
         return {'message': 'Aktivitas usaha berhasil disimpan.'};
       } catch (_) {
         _replaceList(_products, originalProducts);
@@ -1423,6 +1515,8 @@ class ApiClient {
       'business_category_id': profile['business_category_id'] ?? 'other',
       'business_subcategory': profile['business_subcategory'] ?? 'Lainnya',
       'business_custom_category': profile['business_custom_category'] ?? '',
+      'business_custom_categories':
+          profile['business_custom_categories'] ?? const <String>[],
       'business_stock_enabled': profile['business_stock_enabled'] ?? false,
       'business_costing_method':
           profile['business_costing_method'] ?? 'weighted_average',
@@ -1436,6 +1530,7 @@ class ApiClient {
   }) async {
     final prefs = await SharedPreferences.getInstance();
     final userChanged = _currentUser?.id != user.id;
+    _externalSession = false;
     _currentUser = user;
     if (_isPrototypeAccount(user)) {
       await _preparePrototypeAccount(prefs, user);
@@ -1457,6 +1552,151 @@ class ApiClient {
     }
   }
 
+  Future<void> setExternalSession({
+    required AppUser? user,
+    Map<String, dynamic>? profile,
+    bool notify = true,
+  }) async {
+    await initialize();
+    if (user == null) {
+      await clearSession();
+      return;
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    final userChanged = _currentUser?.id != user.id || !_externalSession;
+    _externalSession = true;
+    _prototypeTestMode = false;
+    _testBusinessProfile = {};
+    _currentUser = user;
+    final cachedProfile = prefs.getString(_externalProfileKey(user.id));
+    _profile = profile != null
+        ? Map<String, dynamic>.from(profile)
+        : cachedProfile == null
+        ? {'id': user.id, 'email': user.email, 'role': 'user'}
+        : Map<String, dynamic>.from(jsonDecode(cachedProfile) as Map);
+    if (userChanged) {
+      await _loadFinanceData(prefs, _activeFinanceKey);
+    }
+    if (notify) _setCurrentUser(user);
+  }
+
+  void notifyExternalSession() {
+    if (_externalSession) _sessionChanges.add(_currentUser);
+  }
+
+  Future<bool> importExternalWorkspace(Map<String, dynamic> workspace) async {
+    final user = _currentUser;
+    if (!_externalSession || user == null) {
+      throw const ApiException(401, 'Silakan masuk terlebih dahulu.');
+    }
+    final prefs = await SharedPreferences.getInstance();
+    final hasPendingChanges = prefs.getBool(_externalSyncKey(user.id)) ?? false;
+    _profile = Map<String, dynamic>.from(
+      workspace['profile'] as Map? ?? const {},
+    );
+    await prefs.setString(_externalProfileKey(user.id), jsonEncode(_profile));
+    if (!hasPendingChanges) {
+      _replaceList(_products, workspace['products']);
+      _replaceList(_stockMovements, workspace['stock_movements']);
+      await _persistFinance(markExternalPending: false);
+    }
+    return hasPendingChanges;
+  }
+
+  Future<bool> importExternalFinance({
+    required Map<String, dynamic> snapshot,
+    required bool initialized,
+  }) async {
+    final user = _currentUser;
+    if (!_externalSession || user == null) {
+      throw const ApiException(401, 'Silakan masuk terlebih dahulu.');
+    }
+    final prefs = await SharedPreferences.getInstance();
+    final hasPendingChanges =
+        prefs.getBool(_externalFinanceSyncKey(user.id)) ?? false;
+    if (hasPendingChanges) return true;
+    if (!initialized) {
+      await prefs.setBool(_externalFinanceSyncKey(user.id), true);
+      return true;
+    }
+    _replaceList(_categories, snapshot['categories']);
+    _replaceList(_transactions, snapshot['transactions']);
+    _replaceList(_debts, snapshot['debts']);
+    _replaceList(_budgets, snapshot['budgets']);
+    _replaceList(_notifications, snapshot['notifications']);
+    _replaceList(_savings, snapshot['savings']);
+    _replaceList(_importHistory, snapshot['import_history']);
+    await _persistFinance(markExternalPending: false);
+    return false;
+  }
+
+  Future<void> updateExternalProfile(Map<String, dynamic> profile) async {
+    if (!_externalSession) return;
+    _profile = {..._profile, ...profile};
+    final userId = _currentUser?.id;
+    if (userId == null) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_externalProfileKey(userId), jsonEncode(_profile));
+  }
+
+  Future<void> markExternalInventorySynced() async {
+    final userId = _currentUser?.id;
+    if (!_externalSession || userId == null) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_externalSyncKey(userId));
+  }
+
+  Future<void> markExternalFinanceSynced() async {
+    final userId = _currentUser?.id;
+    if (!_externalSession || userId == null) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_externalFinanceSyncKey(userId));
+  }
+
+  Future<bool> get hasExternalInventoryChanges async {
+    final userId = _currentUser?.id;
+    if (!_externalSession || userId == null) return false;
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_externalSyncKey(userId)) ?? false;
+  }
+
+  Future<bool> get hasExternalFinanceChanges async {
+    final userId = _currentUser?.id;
+    if (!_externalSession || userId == null) return false;
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_externalFinanceSyncKey(userId)) ?? false;
+  }
+
+  Map<String, dynamic> get externalFinanceSnapshot => {
+    'categories': List<Map<String, dynamic>>.from(_categories),
+    'transactions': List<Map<String, dynamic>>.from(_transactions),
+    'debts': List<Map<String, dynamic>>.from(_debts),
+    'budgets': List<Map<String, dynamic>>.from(_budgets),
+    'notifications': List<Map<String, dynamic>>.from(_notifications),
+    'savings': List<Map<String, dynamic>>.from(_savings),
+    'import_history': List<Map<String, dynamic>>.from(_importHistory),
+  };
+
+  List<BusinessProduct> get externalProducts =>
+      _products.map(BusinessProduct.fromJson).toList();
+
+  List<StockMovement> get externalStockMovements =>
+      _stockMovements.map(StockMovement.fromJson).toList();
+
+  Future<void> _markExternalInventoryPending() async {
+    final userId = _currentUser?.id;
+    if (!_externalSession || userId == null) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_externalSyncKey(userId), true);
+  }
+
+  String _externalSyncKey(String userId) => '$_externalSyncKeyPrefix$userId';
+  String _externalProfileKey(String userId) =>
+      '$_externalProfileKeyPrefix$userId';
+  String _externalFinanceSyncKey(String userId) =>
+      '$_externalFinanceSyncKeyPrefix$userId';
+
   void _setCurrentUser(AppUser? user) {
     _currentUser = user;
     _sessionChanges.add(user);
@@ -1468,6 +1708,7 @@ class ApiClient {
     _profile = {};
     _testBusinessProfile = {};
     _prototypeTestMode = false;
+    _externalSession = false;
     _clearFinance();
     _setCurrentUser(null);
   }
@@ -1485,7 +1726,7 @@ class ApiClient {
     await prefs.setString(_accountsKey, jsonEncode(_accounts));
   }
 
-  Future<void> _persistFinance() async {
+  Future<void> _persistFinance({bool markExternalPending = true}) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
       _activeFinanceKey,
@@ -1496,10 +1737,15 @@ class ApiClient {
         'budgets': _budgets,
         'notifications': _notifications,
         'savings': _savings,
+        'import_history': _importHistory,
         'products': _products,
         'stock_movements': _stockMovements,
       }),
     );
+    final userId = _currentUser?.id;
+    if (markExternalPending && _externalSession && userId != null) {
+      await prefs.setBool(_externalFinanceSyncKey(userId), true);
+    }
   }
 
   Map<String, dynamic> _tagTestData(Map<String, dynamic> row) => {
@@ -1519,6 +1765,9 @@ class ApiClient {
     await initialize();
     final prefs = await SharedPreferences.getInstance();
     final userId = _currentUser?.id;
+    final financeStorageKey = _externalSession
+        ? _activeFinanceKey
+        : _financeKey;
     final testFinance = userId == null
         ? null
         : prefs.getString('$_testFinanceKeyPrefix${userId}_v1');
@@ -1533,7 +1782,7 @@ class ApiClient {
         safe.remove('password_hash');
         return safe;
       }).toList(),
-      'finance': jsonDecode(prefs.getString(_financeKey) ?? '{}'),
+      'finance': jsonDecode(prefs.getString(financeStorageKey) ?? '{}'),
       if (userId != null)
         'prototype_test': {
           'account_id': userId,
@@ -1572,6 +1821,7 @@ class ApiClient {
       _replaceList(_budgets, data['budgets']);
       _replaceList(_notifications, data['notifications']);
       _replaceList(_savings, data['savings']);
+      _replaceList(_importHistory, data['import_history']);
       if (data.containsKey('products')) {
         _replaceList(_products, data['products']);
       }
@@ -1579,6 +1829,7 @@ class ApiClient {
         _replaceList(_stockMovements, data['stock_movements']);
       }
       await _persistFinance();
+      await _markExternalInventoryPending();
     });
   }
 }

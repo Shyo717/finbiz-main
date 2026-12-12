@@ -2,6 +2,7 @@ import 'package:finbiz/core/theme/app_colors.dart';
 import 'package:finbiz/core/widgets/finbiz_logo.dart';
 import 'package:finbiz/core/providers/api_providers.dart';
 import 'package:finbiz/data/services/auth_service.dart';
+import 'package:finbiz/data/services/supabase_service.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -29,6 +30,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   bool _obscureConfirmation = true;
   bool _rememberMe = false;
   String? _errorMessage;
+  String? _infoMessage;
   PasswordResetRequestResult? _resetResult;
 
   @override
@@ -60,6 +62,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     setState(() {
       _isLoading = true;
       _errorMessage = null;
+      _infoMessage = null;
       _resetResult = null;
     });
 
@@ -73,13 +76,19 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
         );
         if (mounted) context.go('/dashboard');
       } else if (widget.mode == AuthScreenMode.register) {
-        await service.register(
+        final signedIn = await service.register(
           email: _emailController.text.trim(),
           password: _passwordController.text,
           fullName: _nameController.text.trim(),
           phone: _phoneController.text.trim(),
         );
-        if (mounted) context.go('/dashboard');
+        if (signedIn && mounted) {
+          context.go('/dashboard');
+        } else if (mounted) {
+          setState(
+            () => _infoMessage = 'Akun berhasil dibuat. Periksa email untuk verifikasi sebelum masuk.',
+          );
+        }
       } else {
         final result = await service.sendPasswordReset(
           _emailController.text.trim(),
@@ -146,7 +155,8 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            if (widget.mode == AuthScreenMode.forgotPassword)
+                            if (widget.mode == AuthScreenMode.forgotPassword &&
+                                !SupabaseService.isConfigured)
                               _demoNotice(
                                 'Mode demo lokal',
                                 'Email tidak dikirim. Setelah permintaan diproses, Anda dapat membuka tautan reset simulasi di aplikasi.',
@@ -198,13 +208,16 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                               autofillHints: const [AutofillHints.email],
                               decoration: InputDecoration(
                                 labelText: widget.mode == AuthScreenMode.login
-                                    ? 'Email atau username'
+                                    ? SupabaseService.isConfigured
+                                          ? 'Email'
+                                          : 'Email atau username'
                                     : 'Email',
                                 prefixIcon: Icon(Icons.email_outlined),
                               ),
                               validator: (value) {
                                 final email = value?.trim() ?? '';
                                 if (widget.mode == AuthScreenMode.login &&
+                                    !SupabaseService.isConfigured &&
                                     email.toLowerCase() == 'siqqid') {
                                   return null;
                                 }
@@ -288,7 +301,8 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                     : null,
                               ),
                             ],
-                            if (widget.mode == AuthScreenMode.login)
+                            if (widget.mode == AuthScreenMode.login &&
+                                !SupabaseService.isConfigured)
                               CheckboxListTile(
                                 contentPadding: EdgeInsets.zero,
                                 controlAffinity:
@@ -306,6 +320,10 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                 _errorMessage!,
                                 isError: true,
                               ),
+                            ],
+                            if (_infoMessage != null) ...[
+                              const SizedBox(height: 12),
+                              _demoNotice('Informasi akun', _infoMessage!),
                             ],
                             const SizedBox(height: 18),
                             SizedBox(
